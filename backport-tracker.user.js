@@ -68,6 +68,37 @@
         return /^next\//i.test(branchName || '') || /^ai-master$/i.test(branchName || '');
     }
 
+    // GitHub's React PR pages no longer render base/head refs into the HTML.
+    // They live in react-app.embeddedData as base64-encoded channel strings:
+    //   "baseRefChannel":"eyJjIjoicmVwbzoxMjM6YnJhbmNoOnJlbGVhc2UvMy45LngiLCJ0IjoxfQ=="
+    // which decodes to {"c":"repo:123:branch:release/3.9.x","t":...}.
+    function findBranchInReactChannels(rootDoc, channelName) {
+        for (const script of rootDoc.querySelectorAll('script[data-target="react-app.embeddedData"]')) {
+            if (!script.textContent.includes(channelName)) continue;
+            try {
+                const data = JSON.parse(script.textContent);
+                let found = null;
+                (function search(obj) {
+                    if (found || !obj || typeof obj !== 'object') return;
+                    if (typeof obj[channelName] === 'string' && obj[channelName]) {
+                        try {
+                            const decoded = JSON.parse(atob(obj[channelName]));
+                            const m = typeof decoded.c === 'string' && decoded.c.match(/branch:(.+)$/);
+                            if (m) found = m[1];
+                        } catch (_) {}
+                        return;
+                    }
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key)) search(obj[key]);
+                    }
+                })(data);
+                if (found) return found;
+            } catch (_) {}
+        }
+
+        return null;
+    }
+
     function findBranchNameInJsonScripts(rootDoc, fieldName) {
         for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
             if (!script.textContent.includes(fieldName)) continue;
@@ -96,6 +127,34 @@
         return findBranchNameInJsonScripts(rootDoc, 'headRefName');
     }
 
+    // React PR pages embed the PR under payload.pullRequestsLayoutRoute.pullRequest
+    // with title/baseBranch/headBranch/state as plain fields.
+    // prNumber may be null to accept any pullRequest object (single-PR pages).
+    function findReactPullRequest(rootDoc, prNumber) {
+        for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
+            if (!script.textContent.includes('pullRequestsLayoutRoute')) continue;
+            try {
+                const data = JSON.parse(script.textContent);
+                let found = null;
+                (function search(obj) {
+                    if (found || !obj || typeof obj !== 'object') return;
+                    const pr = obj.pullRequest;
+                    if (pr && typeof pr.title === 'string'
+                        && (prNumber === null || String(pr.number) === String(prNumber))) {
+                        found = pr;
+                        return;
+                    }
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key) && typeof obj[key] === 'object') search(obj[key]);
+                    }
+                })(data);
+                if (found) return found;
+            } catch (_) {}
+        }
+
+        return null;
+    }
+
     function findPrStateInJsonScripts(rootDoc, prNumber) {
         for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
             if (!script.textContent.includes(prNumber)) continue;
@@ -119,6 +178,14 @@
                 })(data);
                 if (found) return found;
             } catch (_) {}
+        }
+
+        // React payload stores the state as a plain word (OPEN/MERGED/CLOSED)
+        // or a display-style enum (e.g. REPO_PULL_REQUEST_STATE_OPEN).
+        const reactPr = findReactPullRequest(rootDoc, prNumber);
+        if (reactPr && typeof reactPr.state === 'string') {
+            const m = reactPr.state.match(/(?:^|_)(OPEN|MERGED|CLOSED)$/);
+            if (m) return m[1];
         }
 
         return null;
@@ -150,6 +217,9 @@
             } catch (_) {}
         }
 
+        const reactPr = findReactPullRequest(rootDoc, prNumber);
+        if (reactPr && typeof reactPr.title === 'string') return reactPr.title.trim();
+
         return null;
     }
 
@@ -167,7 +237,18 @@
             return branchEl.textContent.trim().replace(/^(?:Base|Head|Compare):\s*/i, '');
         }
 
-        return type === 'base' ? findBaseBranchInJsonScripts(rootDoc) : findHeadBranchInJsonScripts(rootDoc);
+        const fromJson = type === 'base' ? findBaseBranchInJsonScripts(rootDoc) : findHeadBranchInJsonScripts(rootDoc);
+        if (fromJson) return fromJson;
+
+        // React PR pages: refs live in the embedded pullRequest object, with
+        // base64 channel blobs as a further fallback.
+        const reactPr = findReactPullRequest(rootDoc, null);
+        if (reactPr) {
+            const v = type === 'base' ? reactPr.baseBranch : reactPr.headBranch;
+            if (typeof v === 'string' && v) return v;
+        }
+
+        return findBranchInReactChannels(rootDoc, type === 'base' ? 'baseRefChannel' : 'headRefChannel');
     }
 
     function findPrTitleInDoc(rootDoc, prNumber) {
