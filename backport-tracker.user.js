@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Backport Tracker
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      3.1
 // @description  Track backport PR status; detect label/PR gaps; copy unmerged
 // @author       Stella
 // @match        https://github.com/*/*/pull/*
@@ -630,6 +630,30 @@
 
         const parsePage = (html) => {
             const doc = new DOMParser().parseFromString(html, 'text/html');
+
+            // Preferred: GitHub now renders the PR list as a React app; results
+            // live in an embedded JSON payload instead of <a> elements.
+            doc.querySelectorAll('script[type="application/json"]').forEach(script => {
+                if (!script.textContent.includes('repoPullsDashboardContentRoute')) return;
+                try {
+                    const route = JSON.parse(script.textContent).payload.repoPullsDashboardContentRoute;
+                    (route.results || []).forEach(r => {
+                        const prNum = String(r.number);
+                        if (prNum === String(originalPrNumber) || seen.has(prNum)) return;
+                        const title = r.title || '';
+                        seen.add(prNum);
+                        const bm = title.match(BRANCH_FROM_TITLE);
+                        results.push({
+                            id: prNum,
+                            url: r.permalink || `https://github.com/${repo}/pull/${prNum}`,
+                            branch: bm ? bm[1] : null,
+                            backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
+                        });
+                    });
+                } catch (_) {}
+            });
+
+            // Fallback: server-rendered <a> links (older GitHub UI).
             doc.querySelectorAll('a[href*="/pull/"]').forEach(link => {
                 const m = link.href.match(/\/pull\/(\d+)/);
                 if (!m) return;
