@@ -42,6 +42,8 @@ For original PRs, the script builds the backport list from multiple sources so i
 
 For each open backport PR, the script reads GitHub status checks and turns them into the user-facing states above.
 
+It supports both the classic Conversation view and GitHub's newer PR **Overview** page, and falls back gracefully as GitHub changes its markup. Open backports whose workflows are still waiting for maintainer approval are reported as `RUNNING`, not `PASS`.
+
 ## Copy Actions
 
 - **Copy summary**: copies every discovered backport entry.
