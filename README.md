@@ -19,7 +19,11 @@ Tampermonkey userscript for GitHub pull requests. It adds a compact backport pan
 
 Raw install URL:
 
-`https://raw.githubusercontent.com/houmkh/tampermonkey-backport-tracker/master/backport-tracker.user.js`
+`https://raw.githubusercontent.com/richard-yang-kong/tampermonkey-backport-tracker/master/backport-tracker.user.js`
+
+> This fork carries the Overview-view fixes. Install from the URL above — the
+> upstream URL auto-updates the script back to a build that cannot find the
+> Overview sidebar.
 
 ## Status Meanings
 

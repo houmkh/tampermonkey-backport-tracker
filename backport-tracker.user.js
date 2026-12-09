@@ -1,17 +1,18 @@
 // ==UserScript==
 // @name         Backport Tracker
 // @namespace    http://tampermonkey.net/
-// @version      3.1
+// @version      3.3
 // @description  Track backport PR status; detect label/PR gaps; copy unmerged
 // @author       Stella
 // @match        https://github.com/*/*/pull/*
 // @connect      github.com
 // @run-at       document-end
-// @updateURL    https://raw.githubusercontent.com/houmkh/tampermonkey-backport-tracker/master/backport-tracker.user.js
-// @downloadURL  https://raw.githubusercontent.com/houmkh/tampermonkey-backport-tracker/master/backport-tracker.user.js
+// @updateURL    https://raw.githubusercontent.com/richard-yang-kong/tampermonkey-backport-tracker/master/backport-tracker.user.js
+// @downloadURL  https://raw.githubusercontent.com/richard-yang-kong/tampermonkey-backport-tracker/master/backport-tracker.user.js
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @icon         https://raw.githubusercontent.com/primer/octicons/main/icons/git-pull-request-24.svg
 // ==/UserScript==
 
 GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
@@ -33,6 +34,9 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     let needsSectionRestore = false;
     let hovercardFetched = false; // reset on URL change; prevents repeated failing requests
     let lastScanSettled = false;
+    // Kept after React detaches it so we can re-insert the already-rendered
+    // panel without rebuilding it or waiting for an in-flight scan.
+    let mountedSection = null;
     const PREFIX = "[Backport Tracker]";
     const DEBUG = false;
     const FAILED_CHECK_STATES = ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED'];
@@ -83,12 +87,52 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         return `https://github.com/${repo}/pull/${prNumber}`;
     }
 
+    // A hung request would leave isScanning true forever, which also blocks
+    // re-injecting the panel after React re-renders the sidebar.
+    const FETCH_TIMEOUT_MS = 15000;
+    function fetchWithTimeout(url, options = {}) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+        return fetch(url, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+    }
+
     function hasBackportToken(value) {
         return /\bbackport\b/i.test(value || '');
     }
 
     function isBackportBaseBranch(branchName) {
         return /^next\//i.test(branchName || '') || /^ai-master$/i.test(branchName || '');
+    }
+
+    // GitHub's React PR pages no longer render base/head refs into the HTML.
+    // They live in react-app.embeddedData as base64-encoded channel strings:
+    //   "baseRefChannel":"eyJjIjoicmVwbzoxMjM6YnJhbmNoOnJlbGVhc2UvMy45LngiLCJ0IjoxfQ=="
+    // which decodes to {"c":"repo:123:branch:release/3.9.x","t":...}.
+    function findBranchInReactChannels(rootDoc, channelName) {
+        for (const script of rootDoc.querySelectorAll('script[data-target="react-app.embeddedData"]')) {
+            if (!script.textContent.includes(channelName)) continue;
+            try {
+                const data = JSON.parse(script.textContent);
+                let found = null;
+                (function search(obj) {
+                    if (found || !obj || typeof obj !== 'object') return;
+                    if (typeof obj[channelName] === 'string' && obj[channelName]) {
+                        try {
+                            const decoded = JSON.parse(atob(obj[channelName]));
+                            const m = typeof decoded.c === 'string' && decoded.c.match(/branch:(.+)$/);
+                            if (m) found = m[1];
+                        } catch (_) {}
+                        return;
+                    }
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key)) search(obj[key]);
+                    }
+                })(data);
+                if (found) return found;
+            } catch (_) {}
+        }
+
+        return null;
     }
 
     function findBranchNameInJsonScripts(rootDoc, fieldName) {
@@ -119,6 +163,35 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         return findBranchNameInJsonScripts(rootDoc, 'headRefName');
     }
 
+    // React PR pages embed the PR under payload.pullRequestsLayoutRoute.pullRequest
+    // with title/baseBranch/headBranch/state as plain fields.
+    // prNumber may be null to accept any pullRequest object (single-PR pages).
+    function findReactPullRequest(rootDoc, prNumber) {
+        for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
+            const text = script.textContent;
+            if (!text.includes('pullRequest') && !text.includes('baseBranch')) continue;
+            try {
+                const data = JSON.parse(text);
+                let found = null;
+                (function search(obj) {
+                    if (found || !obj || typeof obj !== 'object') return;
+                    const pr = obj.pullRequest;
+                    if (pr && (typeof pr.title === 'string' || typeof pr.baseBranch === 'string')
+                        && (prNumber === null || String(pr.number) === String(prNumber))) {
+                        found = pr;
+                        return;
+                    }
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key) && typeof obj[key] === 'object') search(obj[key]);
+                    }
+                })(data);
+                if (found) return found;
+            } catch (_) {}
+        }
+
+        return null;
+    }
+
     function findPrStateInJsonScripts(rootDoc, prNumber) {
         for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
             if (!script.textContent.includes(prNumber)) continue;
@@ -142,6 +215,14 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
                 })(data);
                 if (found) return found;
             } catch (_) {}
+        }
+
+        // React payload stores the state as a plain word (OPEN/MERGED/CLOSED)
+        // or a display-style enum (e.g. REPO_PULL_REQUEST_STATE_OPEN).
+        const reactPr = findReactPullRequest(rootDoc, prNumber);
+        if (reactPr && typeof reactPr.state === 'string') {
+            const m = reactPr.state.match(/(?:^|_)(OPEN|MERGED|CLOSED)$/);
+            if (m) return m[1];
         }
 
         return null;
@@ -173,6 +254,9 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             } catch (_) {}
         }
 
+        const reactPr = findReactPullRequest(rootDoc, prNumber);
+        if (reactPr && typeof reactPr.title === 'string') return reactPr.title.trim();
+
         return null;
     }
 
@@ -190,7 +274,18 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             return branchEl.textContent.trim().replace(/^(?:Base|Head|Compare):\s*/i, '');
         }
 
-        return type === 'base' ? findBaseBranchInJsonScripts(rootDoc) : findHeadBranchInJsonScripts(rootDoc);
+        const fromJson = type === 'base' ? findBaseBranchInJsonScripts(rootDoc) : findHeadBranchInJsonScripts(rootDoc);
+        if (fromJson) return fromJson;
+
+        // React PR pages: refs live in the embedded pullRequest object, with
+        // base64 channel blobs as a further fallback.
+        const reactPr = findReactPullRequest(rootDoc, null);
+        if (reactPr) {
+            const v = type === 'base' ? reactPr.baseBranch : reactPr.headBranch;
+            if (typeof v === 'string' && v) return v;
+        }
+
+        return findBranchInReactChannels(rootDoc, type === 'base' ? 'baseRefChannel' : 'headRefChannel');
     }
 
     function findPrTitleInDoc(rootDoc, prNumber) {
@@ -292,6 +387,21 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             }
         }
 
+        // React PR pages (including the new Overview view) often render no
+        // .commit-ref and use pullRequest.baseBranch instead of baseRefName.
+        // Read the embedded payload before giving up and falling back to the
+        // hovercard request.
+        if (!branchName) {
+            const reactPr = findReactPullRequest(document, currentPr ? currentPr.prNumber : null);
+            if (reactPr && typeof reactPr.baseBranch === 'string' && reactPr.baseBranch) {
+                branchName = reactPr.baseBranch;
+            }
+        }
+
+        if (!branchName) {
+            branchName = findPrBranchInDoc(document, 'base');
+        }
+
         if (!branchName) return null;
 
         const headBranch = findPrBranchInDoc(document, 'head');
@@ -312,7 +422,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     // =====================================================================
     async function getPrContextFromHovercard(repo, prNumber) {
         try {
-            const resp = await fetch(
+            const resp = await fetchWithTimeout(
                 `https://github.com/${repo}/pull/${prNumber}/hovercard`,
                 { headers: { 'X-Requested-With': 'XMLHttpRequest' } }
             );
@@ -344,6 +454,12 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             }
 
             if (!baseBranch) return null;
+
+            // .commit-ref text is rendered as "owner:branch"; git refs cannot
+            // contain ':', so drop the owner prefix before matching targets.
+            const stripOwner = ref => (ref || '').trim().replace(/^[^:\s\/]+:/, '');
+            baseBranch = stripOwner(baseBranch);
+            headBranch = stripOwner(headBranch);
 
             const title = findPrTitleInDoc(document, prNumber);
             const isBackport = isBackportPrCandidate({ title, headBranch, baseBranch });
@@ -414,7 +530,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         let doc = document;
         if (!isCurrentPage) {
             try {
-                const resp = await fetch(classicPullUrl(prUrl), { headers: { "Accept": "text/html" } });
+                const resp = await fetchWithTimeout(classicPullUrl(prUrl), { headers: { "Accept": "text/html" } });
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const html = await resp.text();
                 doc = new DOMParser().parseFromString(html, 'text/html');
@@ -450,7 +566,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
 
         if (!state && !isCurrentPage) {
             try {
-                const resp = await fetch(`${prUrl}/hovercard`, { headers: { "X-Requested-With": "XMLHttpRequest" } });
+                const resp = await fetchWithTimeout(`${prUrl}/hovercard`, { headers: { "X-Requested-With": "XMLHttpRequest" } });
                 if (resp.ok) {
                     const hcHtml = await resp.text();
                     if (/Status:\s*Merged|State--merged|octicon-git-merge/i.test(hcHtml)) state = 'MERGED';
@@ -490,7 +606,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         if (clientVersion) fetchHeaders["x-github-client-version"] = clientVersion;
 
         try {
-            const apiResp = await fetch(`${prUrl}/page_data/status_checks`, { headers: fetchHeaders });
+            const apiResp = await fetchWithTimeout(`${prUrl}/page_data/status_checks`, { headers: fetchHeaders });
             if (!apiResp.ok) throw new Error(`HTTP ${apiResp.status}`);
 
             const jsonData = await apiResp.json();
@@ -587,7 +703,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     // =====================================================================
     function getBackportBranchesFromLabels() {
         const names = new Set();
-        const sidebar = document.querySelector(SIDEBAR_SEL);
+        const sidebar = getSidebarEl();
         if (!sidebar) return [];
 
         // GitHub uses several DOM structures across UI versions; try them all
@@ -722,6 +838,30 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
 
         const parsePage = (html) => {
             const doc = new DOMParser().parseFromString(html, 'text/html');
+
+            // Preferred: GitHub now renders the PR list as a React app; results
+            // live in an embedded JSON payload instead of <a> elements.
+            doc.querySelectorAll('script[type="application/json"]').forEach(script => {
+                if (!script.textContent.includes('repoPullsDashboardContentRoute')) return;
+                try {
+                    const route = JSON.parse(script.textContent).payload.repoPullsDashboardContentRoute;
+                    (route.results || []).forEach(r => {
+                        const prNum = String(r.number);
+                        if (prNum === String(originalPrNumber) || seen.has(prNum)) return;
+                        const title = r.title || '';
+                        seen.add(prNum);
+                        const bm = title.match(BRANCH_FROM_TITLE);
+                        results.push({
+                            id: prNum,
+                            url: r.permalink || `https://github.com/${repo}/pull/${prNum}`,
+                            branch: bm ? bm[1] : null,
+                            backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
+                        });
+                    });
+                } catch (_) {}
+            });
+
+            // Fallback: server-rendered <a> links (older GitHub UI).
             doc.querySelectorAll('a[href*="/pull/"]').forEach(link => {
                 const m = link.href.match(/\/pull\/(\d+)/);
                 if (!m) return;
@@ -745,7 +885,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         const base = `https://github.com/${repo}/pulls?q=is%3Apr+${originalPrNumber}`;
         await Promise.all(['+is%3Aopen', '+is%3Amerged', '+is%3Aclosed'].map(async state => {
             try {
-                const resp = await fetch(base + state, { headers: { Accept: 'text/html' } });
+                const resp = await fetchWithTimeout(base + state, { headers: { Accept: 'text/html' } });
                 if (resp.ok) parsePage(await resp.text());
             } catch (_) {}
         }));
@@ -761,7 +901,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     async function getRerunAuthenticityToken(repo, runId, prNumber) {
         const pageUrl = `https://github.com/${repo}/actions/runs/${runId}`
             + (prNumber ? `?pr=${prNumber}` : '');
-        const resp = await fetch(pageUrl, { headers: { Accept: 'text/html' } });
+        const resp = await fetchWithTimeout(pageUrl, { headers: { Accept: 'text/html' } });
         if (!resp.ok) return null;
         const doc = new DOMParser().parseFromString(await resp.text(), 'text/html');
 
@@ -840,7 +980,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         if (csrf) {
             const body = new URLSearchParams({ _method: 'put', authenticity_token: csrf });
             if (failedOnly) body.set('only_failed_check_runs', 'true');
-            const resp = await fetch(sessionUrl, {
+            const resp = await fetchWithTimeout(sessionUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',
@@ -857,7 +997,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             if (!token) {
                 throw new Error(csrf ? 'Re-run rejected by GitHub' : 'No CSRF token found');
             }
-            const apiResp = await fetch(endpoint, {
+            const apiResp = await fetchWithTimeout(endpoint, {
                 method: 'POST',
                 headers: {
                     'Authorization': `token ${token}`,
@@ -919,7 +1059,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         if (localCandidate) return localCandidate;
 
         try {
-            const resp = await fetch(classicPullUrl(buildPullUrl(repo, currentPrNumber)), { headers: { Accept: 'text/html' } });
+            const resp = await fetchWithTimeout(classicPullUrl(buildPullUrl(repo, currentPrNumber)), { headers: { Accept: 'text/html' } });
             if (!resp.ok) return null;
             const html = await resp.text();
             const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -934,11 +1074,20 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     // directly instead of re-serialising + re-parsing the entire page HTML.
     function getMainPRStateFromDOM() {
         const badge = document.querySelector(STATE_BADGE_SEL + ', .gh-header-meta .State');
-        if (!badge) return null;
-        const t = badge.textContent.toLowerCase();
-        if (t.includes('merged')) return 'MERGED';
-        if (t.includes('closed')) return 'CLOSED';
-        if (t.includes('open'))   return 'OPEN';
+        if (badge) {
+            const t = badge.textContent.toLowerCase();
+            if (t.includes('merged')) return 'MERGED';
+            if (t.includes('closed')) return 'CLOSED';
+            if (t.includes('open'))   return 'OPEN';
+        }
+
+        // Overview view has no .State badge; the state lives in the payload.
+        const currentPr = parseGithubUrl(window.location.href);
+        const reactPr = findReactPullRequest(document, currentPr ? currentPr.prNumber : null);
+        if (reactPr && typeof reactPr.state === 'string') {
+            const m = reactPr.state.match(/(?:^|_)(OPEN|MERGED|CLOSED)$/);
+            if (m) return m[1];
+        }
         return null;
     }
 
@@ -1045,7 +1194,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         }
 
         const roots = [
-            document.querySelector(SIDEBAR_SEL),
+            getSidebarEl(),
             document.querySelector('#discussion_bucket, [data-testid="issue-viewer"], [data-testid="issue-body"]'),
         ].filter(Boolean);
 
@@ -1531,7 +1680,16 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     // MutationObserver-based startup: fires the moment React renders the
     // sidebar and base-branch elements — no fixed-delay retry loops needed.
     // =====================================================================
-    const SIDEBAR_SEL = '.Layout-sidebar, #partial-discussion-sidebar, [id="pr-conversation-sidebar"], [data-testid="sidebar"], [data-testid="sticky-sidebar"]';
+    // Prefer GitHub's real sidebar-item container. The React pane
+    // (#pr-conversation-sidebar) wraps it and re-renders, dropping foreign
+    // children — both in the classic view and in the new Overview view.
+    function getSidebarEl() {
+        return document.querySelector('#partial-discussion-sidebar')
+            || document.querySelector('[data-testid="sticky-sidebar"]')
+            || document.querySelector('#pr-conversation-sidebar')
+            || document.querySelector('.Layout-sidebar')
+            || document.querySelector('[data-testid="sidebar"]');
+    }
     let domObserver = null;
     let sidebarObserver = null;
 
@@ -1553,7 +1711,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             if (!isScanning) scheduleInitRetry(0);
         });
 
-        sidebarObserver.observe(sidebar, { childList: true });
+        sidebarObserver.observe(sidebar, { childList: true, subtree: true });
     }
 
     function maybeRestoreTrackerSection() {
@@ -1564,7 +1722,18 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         }
 
         needsSectionRestore = false;
-        scheduleInitRetry(0);
+        if (!restoreMountedSection()) scheduleInitRetry(0);
+    }
+
+    // Re-attach the panel React detached (same node, listeners intact).
+    function restoreMountedSection() {
+        if (!mountedSection || !lastPrContext) return false;
+        if (document.getElementById('backport-tracker-section')) return true;
+        const sidebar = getSidebarEl();
+        if (!sidebar) return false;
+        sidebar.prepend(mountedSection);
+        armSidebarObserver(sidebar);
+        return true;
     }
 
     function armObserver() {
@@ -1572,7 +1741,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
 
         // Immediate check: if sidebar is already in the DOM, call init() now.
         // init() handles prContext detection (DOM, JSON, and hovercard fallback).
-        if (document.querySelector(SIDEBAR_SEL)) {
+        if (getSidebarEl()) {
             scheduleInitRetry(0);
             return;
         }
@@ -1582,7 +1751,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         // so we don't gate on getPrContext() here — that would block PRs whose
         // base-branch info only becomes available via the hovercard API.
         domObserver = new MutationObserver(() => {
-            if (!document.querySelector(SIDEBAR_SEL)) return;
+            if (!getSidebarEl()) return;
             domObserver.disconnect();
             domObserver = null;
             scheduleInitRetry(0);
@@ -1591,14 +1760,18 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
     }
 
     async function init() {
-        if (isScanning) return;
-        clearInitRetryTimer();
-
         // Compare pathname only — ignore hash/query so GitHub SPA URL decorations
         // (e.g. #issuecomment-xxx, ?notification_referrer_id=...) don't trigger
         // a spurious section removal and rebuild (which causes the visible flash).
         const currentUrl = window.location.pathname;
         const urlChanged = currentUrl !== lastUrl;
+
+        // Never re-attach the previous PR's panel after navigating away.
+        if (isScanning) {
+            if (!urlChanged) restoreMountedSection();
+            return;
+        }
+        clearInitRetryTimer();
 
         if (urlChanged) {
             lastUrl = currentUrl; lastPrState = ""; lastPrContext = null; backportData = []; lastScanSettled = false;
@@ -1610,8 +1783,9 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
             clearSidebarObserver();
             const old = document.getElementById('backport-tracker-section');
             if (old) old.remove();
+            mountedSection = null;
         }
-        const sidebar = document.querySelector(SIDEBAR_SEL);
+        const sidebar = getSidebarEl();
 
         // Need a sidebar to prepend into — if not present yet, wait for it
         if (!sidebar) {
@@ -1677,6 +1851,7 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         uiRoot.id = "backport-ui-root";
         section.appendChild(uiRoot);
         sidebar.prepend(section);
+        mountedSection = section;
         needsSectionRestore = false;
         armSidebarObserver(sidebar);
 
@@ -1756,6 +1931,16 @@ GM_registerMenuCommand('Set GitHub PAT for CI restart', () => {
         if (lastPrContext && lastPrContext.isBackport && document.getElementById('backport-tracker-section')) return;
         init();
     }, 5000); // safety-net poll
+
+    // React owns the sidebar in the Overview view and can replace it (with our
+    // section) on any data update. Remount promptly instead of waiting for the
+    // 5s safety poll; init() is a no-op when the section is present.
+    setInterval(() => {
+        if (!shouldRunSafetyPoll()) return;
+        if (document.getElementById('backport-tracker-section')) return;
+        if (window.location.pathname === lastUrl && restoreMountedSection()) return;
+        init();
+    }, 1000);
 
     // Re-scan while CI is still running so the rows settle on their own.
     // A scan costs several requests, so it only runs on a visible tab and
