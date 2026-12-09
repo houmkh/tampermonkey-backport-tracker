@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Backport Tracker
 // @namespace    http://tampermonkey.net/
-// @version      3.2
+// @version      4.0
 // @description  Track backport PR status; detect label/PR gaps; copy unmerged
 // @author       Stella
 // @match        https://github.com/*/*/pull/*
@@ -22,6 +22,11 @@
     let lastPrState = "";
     let lastPrContext = null;
     let isScanning = false;
+    // Incremented whenever the target page changes (or a refresh is requested).
+    // A scan captures the value it started with and stops touching the DOM once
+    // it no longer matches, so a slow in-flight scan for the previous PR can
+    // never paint its rows into the next PR's sidebar.
+    let scanGeneration = 0;
     let initRetryTimer = null;
     let needsSectionRestore = false;
     let hovercardFetched = false; // reset on URL change; prevents repeated failing requests
@@ -68,10 +73,104 @@
         return /^next\//i.test(branchName || '') || /^ai-master$/i.test(branchName || '');
     }
 
-    // GitHub's React PR pages no longer render base/head refs into the HTML.
-    // They live in react-app.embeddedData as base64-encoded channel strings:
+    // =====================================================================
+    // Selectors for GitHub's PR "Overview" page (public preview, Nov 2026).
+    // New rules come first so they win; classic rules stay as fallbacks so the
+    // script keeps working on the old Conversation view and on ?overview=false.
+    // =====================================================================
+    const SIDEBAR_SEL = '[data-testid="sticky-sidebar"], .Layout-sidebar, #partial-discussion-sidebar, ' +
+        '[id="pr-conversation-sidebar"], [data-testid="sidebar"]';
+
+    // Prefer the innermost sidebar container: the classic view nests
+    // #partial-discussion-sidebar inside #pr-conversation-sidebar.
+    function findSidebar() {
+        const matches = [...document.querySelectorAll(SIDEBAR_SEL)];
+        if (matches.length === 0) return null;
+        // The most deeply nested match is the actual sidebar contents panel.
+        return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[0];
+    }
+
+    const BASE_BRANCH_SEL = '[class*="baseBranchGroup"] [data-component="BranchName"], ' +
+        '[data-testid="base-ref-name"], .base-ref, .commit-ref[title^="Base:"], .commit-ref[data-ref-type="base"]';
+
+    const HEAD_BRANCH_SEL = '[class*="headBranchGroup"] [data-component="BranchName"], ' +
+        '[data-testid="head-ref-name"], .head-ref, .commit-ref[title^="Head:"], ' +
+        '.commit-ref[title^="Compare:"], .commit-ref[data-ref-type="head"]';
+
+    // New UI renders <span data-component="StateLabel" data-status="pullOpened">.
+    const STATE_BADGE_SEL = '[data-component="StateLabel"][data-status], ' +
+        '#partial-discussion-header .State, .gh-header-meta .State, ' +
+        '[data-testid="state-badge"], .gh-header-meta [data-testid="state-badge"]';
+
+    const TITLE_SEL = 'h1 .markdown-title, h1 [data-component="Text"], ' +
+        '.js-issue-title, [data-testid="issue-title"], .markdown-title';
+
+    const COMMENT_BODY_SEL = '.comment-body, [data-testid="markdown-body"], .markdown-body';
+
+    const FIRST_COMMENT_SEL = '.comment-body, [data-testid="markdown-body"], ' +
+        'section[aria-label="Description"] .markdown-body, section[aria-label="Description"] [class*="markdown-body"]';
+
+    // Remote PR pages are parsed in the classic view: it still server-renders the
+    // timeline, comment bodies and label `data-name` attributes we rely on.
+    function classicPullUrl(prUrl) {
+        return `${prUrl}${prUrl.includes('?') ? '&' : '?'}overview=false`;
+    }
+
+    function stripOwnerPrefix(text) {
+        if (!text) return text;
+        return text.trim().replace(/^(?:Base|Head|Compare):\s*/i, '').replace(/^[^/\s:]+:(?!\/)/, '');
+    }
+
+    // New UI state badges carry a machine-readable data-status attribute:
+    // pullOpened | pullClosed | pullMerged | draft
+    function readStateBadge(badge) {
+        if (!badge) return null;
+        const status = (badge.getAttribute('data-status') || '').toLowerCase();
+        if (status.includes('merged')) return 'MERGED';
+        if (status.includes('closed')) return 'CLOSED';
+        if (status.includes('open') || status.includes('draft')) return 'OPEN';
+
+        const text = (badge.textContent || '').toLowerCase();
+        if (text.includes('merged')) return 'MERGED';
+        if (text.includes('closed')) return 'CLOSED';
+        if (text.includes('open') || text.includes('draft')) return 'OPEN';
+        return null;
+    }
+
+    // Both the Overview and the Conversation view embed the PR as
+    // payload.pullRequestsLayoutRoute.pullRequest = { number, state, title,
+    // baseBranch, headBranch, headSha, ... }
+    function findEmbeddedPullRequest(rootDoc, prNumber) {
+        for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
+            const text = script.textContent || '';
+            if (!text.includes('"pullRequest"') && !text.includes('baseBranch')) continue;
+            try {
+                const data = JSON.parse(text);
+                let found = null;
+                (function search(obj) {
+                    if (found || !obj || typeof obj !== 'object') return;
+                    const pr = obj.pullRequest;
+                    if (pr && typeof pr === 'object'
+                        && (typeof pr.baseBranch === 'string' || typeof pr.headBranch === 'string')
+                        && (!prNumber || String(pr.number) === String(prNumber))) {
+                        found = pr;
+                        return;
+                    }
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key)) search(obj[key]);
+                    }
+                })(data);
+                if (found) return found;
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    // GitHub's React PR pages also encode refs in the embedded data as
+    // base64 channel strings:
     //   "baseRefChannel":"eyJjIjoicmVwbzoxMjM6YnJhbmNoOnJlbGVhc2UvMy45LngiLCJ0IjoxfQ=="
     // which decodes to {"c":"repo:123:branch:release/3.9.x","t":...}.
+    // Used as a last resort when the PR object itself is absent.
     function findBranchInReactChannels(rootDoc, channelName) {
         for (const script of rootDoc.querySelectorAll('script[data-target="react-app.embeddedData"]')) {
             if (!script.textContent.includes(channelName)) continue;
@@ -99,6 +198,47 @@
         return null;
     }
 
+    // The Overview page keeps the PR body here instead of in a .comment-body node.
+    function findPrDescriptionHtml(rootDoc) {
+        for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
+            const text = script.textContent || '';
+            if (!text.includes('pullRequestsOverviewIndexRoute')) continue;
+            try {
+                const data = JSON.parse(text);
+                const description = data?.payload?.pullRequestsOverviewIndexRoute?.description;
+                if (typeof description === 'string' && description) return description;
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    // Head-commit lookup for the classic (pre-React) view, which does not embed
+    // headSha in JSON. The page already renders a per-commit CI rollup link for
+    // every commit in the timeline, so reuse GitHub's own URL instead of
+    // re-deriving it. Commits are listed oldest→newest, so the LAST one is the
+    // PR head — taking the first would pick an earlier commit in the timeline.
+    function findHeadShaInDoc(rootDoc) {
+        // Prefer GitHub's own per-commit rollup URL (robust to markup changes).
+        const rollupShas = [...rootDoc.querySelectorAll(
+            '[data-deferred-details-content-url*="/commit/"], [data-url*="commit_status_icon?oid="]'
+        )].map(el => {
+            const url = (el.getAttribute('data-deferred-details-content-url') ||
+                el.getAttribute('data-url') || '').replace(/&amp;/g, '&');
+            return url.match(/\/commit\/[^/]+\/([0-9a-f]{7,40})\/status-details/i)?.[1]
+                || url.match(/commit_status_icon\?oid=([0-9a-f]{7,40})/i)?.[1]
+                || null;
+        }).filter(Boolean);
+
+        if (rollupShas.length > 0) return rollupShas[rollupShas.length - 1];
+
+        const commitLinks = [...rootDoc.querySelectorAll('a[href*="/commits/"]')]
+            .map(a => a.getAttribute('href')?.match(/\/commits\/([0-9a-f]{7,40})/i)?.[1])
+            .filter(Boolean);
+        if (commitLinks.length > 0) return commitLinks[commitLinks.length - 1];
+
+        return null;
+    }
+
     function findBranchNameInJsonScripts(rootDoc, fieldName) {
         for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
             if (!script.textContent.includes(fieldName)) continue;
@@ -120,11 +260,13 @@
     }
 
     function findBaseBranchInJsonScripts(rootDoc) {
-        return findBranchNameInJsonScripts(rootDoc, 'baseRefName');
+        return findEmbeddedPullRequest(rootDoc)?.baseBranch
+            || findBranchNameInJsonScripts(rootDoc, 'baseRefName');
     }
 
     function findHeadBranchInJsonScripts(rootDoc) {
-        return findBranchNameInJsonScripts(rootDoc, 'headRefName');
+        return findEmbeddedPullRequest(rootDoc)?.headBranch
+            || findBranchNameInJsonScripts(rootDoc, 'headRefName');
     }
 
     // React PR pages embed the PR under payload.pullRequestsLayoutRoute.pullRequest
@@ -155,6 +297,14 @@
         return null;
     }
 
+    // Pull-request states arrive either as a plain word (OPEN/MERGED/CLOSED)
+    // or as a display-style enum (REPO_PULL_REQUEST_STATE_OPEN).
+    function normalizePrState(raw) {
+        if (typeof raw !== 'string') return null;
+        const m = raw.trim().toUpperCase().match(/(?:^|_)(OPEN|MERGED|CLOSED)$/);
+        return m ? m[1] : null;
+    }
+
     function findPrStateInJsonScripts(rootDoc, prNumber) {
         for (const script of rootDoc.querySelectorAll('script[type="application/json"]')) {
             if (!script.textContent.includes(prNumber)) continue;
@@ -164,12 +314,12 @@
                 (function search(obj) {
                     if (found || !obj || typeof obj !== 'object') return;
                     if (obj.pullRequest && String(obj.pullRequest.number) === String(prNumber) && obj.pullRequest.state) {
-                        found = obj.pullRequest.state.toUpperCase();
+                        found = normalizePrState(obj.pullRequest.state);
                         return;
                     }
                     if (String(obj.number) === String(prNumber) && obj.state && typeof obj.state === 'string') {
                         if (obj.url && obj.url.includes(`/pull/${prNumber}`)) {
-                            found = obj.state.toUpperCase();
+                            found = normalizePrState(obj.state);
                         }
                     }
                     for (const key in obj) {
@@ -180,13 +330,10 @@
             } catch (_) {}
         }
 
-        // React payload stores the state as a plain word (OPEN/MERGED/CLOSED)
-        // or a display-style enum (e.g. REPO_PULL_REQUEST_STATE_OPEN).
+        // React PR pages carry the PR under pullRequestsLayoutRoute.pullRequest.
         const reactPr = findReactPullRequest(rootDoc, prNumber);
-        if (reactPr && typeof reactPr.state === 'string') {
-            const m = reactPr.state.match(/(?:^|_)(OPEN|MERGED|CLOSED)$/);
-            if (m) return m[1];
-        }
+        const fromReact = normalizePrState(reactPr && reactPr.state);
+        if (fromReact) return fromReact;
 
         return null;
     }
@@ -224,9 +371,7 @@
     }
 
     function findPrBranchInDoc(rootDoc, type) {
-        const selector = type === 'base'
-            ? '[data-testid="base-ref-name"], .base-ref, .commit-ref[title^="Base:"], .commit-ref[data-ref-type="base"]'
-            : '[data-testid="head-ref-name"], .head-ref, .commit-ref[title^="Head:"], .commit-ref[title^="Compare:"], .commit-ref[data-ref-type="head"]';
+        const selector = type === 'base' ? BASE_BRANCH_SEL : HEAD_BRANCH_SEL;
         let branchEl = rootDoc.querySelector(selector);
         if (!branchEl) {
             const refs = rootDoc.querySelectorAll('.commit-ref');
@@ -234,7 +379,7 @@
         }
 
         if (branchEl) {
-            return branchEl.textContent.trim().replace(/^(?:Base|Head|Compare):\s*/i, '');
+            return stripOwnerPrefix(branchEl.textContent);
         }
 
         const fromJson = type === 'base' ? findBaseBranchInJsonScripts(rootDoc) : findHeadBranchInJsonScripts(rootDoc);
@@ -252,7 +397,7 @@
     }
 
     function findPrTitleInDoc(rootDoc, prNumber) {
-        const titleEl = rootDoc.querySelector('.js-issue-title, [data-testid="issue-title"], .markdown-title');
+        const titleEl = rootDoc.querySelector(TITLE_SEL);
         if (titleEl) {
             const title = titleEl.textContent.trim();
             if (title) return title;
@@ -289,15 +434,15 @@
     function getOpenPrStatusBadgeStyle(ciStatus) {
         const base = 'padding:1px 6px;border-radius:2em;font-size:0.85em;white-space:nowrap;';
         if (ciStatus === 'test_fail' || ciStatus === 'error') {
-            return `${base}color:var(--color-danger-fg);border:1px solid var(--color-danger-emphasis);background:var(--color-danger-subtle);`;
+            return `${base}color:var(--fgColor-danger, var(--color-danger-fg));border:1px solid var(--borderColor-danger-emphasis, var(--color-danger-emphasis));background:var(--bgColor-danger-muted, var(--color-danger-subtle));`;
         }
         if (ciStatus === 'ma_pending' || ciStatus === 'pending') {
-            return `${base}color:var(--color-attention-fg);border:1px solid var(--color-attention-emphasis);background:var(--color-attention-subtle);`;
+            return `${base}color:var(--fgColor-attention, var(--color-attention-fg));border:1px solid var(--borderColor-attention-emphasis, var(--color-attention-emphasis));background:var(--bgColor-attention-muted, var(--color-attention-subtle));`;
         }
         if (ciStatus === 'success') {
-            return `${base}color:var(--color-success-fg);border:1px solid var(--color-success-emphasis);background:var(--color-success-subtle);`;
+            return `${base}color:var(--fgColor-success, var(--color-success-fg));border:1px solid var(--borderColor-success-emphasis, var(--color-success-emphasis));background:var(--bgColor-success-muted, var(--color-success-subtle));`;
         }
-        return `${base}color:var(--color-fg-muted);border:1px solid var(--color-border-default);background:var(--color-canvas-subtle);`;
+        return `${base}color:var(--fgColor-muted, var(--color-fg-muted));border:1px solid var(--borderColor-default, var(--color-border-default));background:var(--bgColor-muted, var(--color-canvas-subtle));`;
     }
 
     function getPrContext() {
@@ -305,19 +450,16 @@
 
         // Scope DOM lookups to the PR header to avoid matching branch refs that
         // appear in timeline events, linked backport PRs, or bot comments.
+        // The Overview view has no #partial-discussion-header; its PageHeader
+        // (data-component="PageHeader") holds the branch group instead.
         const headerContainer = document.querySelector(
             '#partial-discussion-header, .gh-header-meta, ' +
             '[data-testid="pr-header"], [data-testid="base-head-compare"], ' +
-            '.js-pull-request-ref-info'
+            '.js-pull-request-ref-info, [data-component="PageHeader"]'
         );
         const scope = headerContainer || document;
 
-        let baseBranchEl = scope.querySelector(
-            '[data-testid="base-ref-name"], ' +
-            '.base-ref, ' +
-            '.commit-ref[title^="Base:"], ' +
-            '.commit-ref[data-ref-type="base"]'
-        );
+        let baseBranchEl = scope.querySelector(BASE_BRANCH_SEL);
         if (!baseBranchEl) {
             // Fallback: GitHub renders base FIRST, head SECOND in the PR header.
             // Only use refs[0] once BOTH refs are present.
@@ -325,28 +467,17 @@
             if (refs.length >= 2) baseBranchEl = refs[0];
         }
 
-        let branchName = baseBranchEl
-            ? baseBranchEl.textContent.trim().replace(/^Base:\s*/i, '')
-            : null;
+        let branchName = baseBranchEl ? stripOwnerPrefix(baseBranchEl.textContent) : null;
 
-        // Final fallback: GitHub embeds PR data as JSON in <script type="application/json">.
-        // This is the most reliable source when the React UI changes break CSS selectors.
+        // Next fallback: both views embed the PR in react-app.embeddedData as
+        // payload.pullRequestsLayoutRoute.pullRequest.baseBranch.
         if (!branchName) {
-            for (const script of document.querySelectorAll('script[type="application/json"]')) {
-                if (!script.textContent.includes('baseRefName')) continue;
-                try {
-                    const data = JSON.parse(script.textContent);
-                    let found = null;
-                    (function search(obj) {
-                        if (found || !obj || typeof obj !== 'object') return;
-                        if (typeof obj.baseRefName === 'string' && obj.baseRefName) { found = obj.baseRefName; return; }
-                        for (const k in obj) {
-                            if (Object.prototype.hasOwnProperty.call(obj, k)) search(obj[k]);
-                        }
-                    })(data);
-                    if (found) { branchName = found; break; }
-                } catch (_) {}
-            }
+            branchName = findEmbeddedPullRequest(document, currentPr?.prNumber)?.baseBranch || null;
+        }
+
+        // Final fallback: the classic view also embeds baseRefName in JSON.
+        if (!branchName) {
+            branchName = findBranchNameInJsonScripts(document, 'baseRefName');
         }
 
         if (!branchName) return null;
@@ -377,26 +508,22 @@
             const html = await resp.text();
             const doc = new DOMParser().parseFromString(html, 'text/html');
 
-            // GitHub hovercards use <bdi> for branch names: "{head} into {base}"
-            const bdis = doc.querySelectorAll('bdi');
-            let headBranch = bdis.length >= 1 ? bdis[0].textContent.trim() : null;
-            let baseBranch = bdis.length >= 2 ? bdis[1].textContent.trim() : null;
-
-            // Plain-text fallback: match " into branch-name"
-            if (!headBranch || !baseBranch) {
-                const m = doc.body.textContent.match(/\b([\w.\-\/]+)\s+into\s+([\w.\-\/]+)/);
-                if (m) {
-                    if (!headBranch) headBranch = m[1];
-                    if (!baseBranch) baseBranch = m[2];
-                }
+            // Current hovercard format: two .commit-ref elements, base first,
+            // head second ("{base} ← {head}"). The <bdi> holds the PR title.
+            let baseBranch = null;
+            let headBranch = null;
+            const refs = doc.querySelectorAll('.commit-ref');
+            if (refs.length >= 2) {
+                baseBranch = stripOwnerPrefix(refs[0].textContent);
+                headBranch = stripOwnerPrefix(refs[1].textContent);
             }
 
-            // Older hovercard format uses .commit-ref elements
+            // Plain-text fallback: "wants to merge N commits into {base} from {head}"
             if (!headBranch || !baseBranch) {
-                const refs = doc.querySelectorAll('.commit-ref');
-                if (refs.length >= 2) {
-                    if (!baseBranch) baseBranch = refs[0].textContent.trim().replace(/^Base:\s*/i, '');
-                    if (!headBranch) headBranch = refs[1].textContent.trim().replace(/^(?:Head|Compare):\s*/i, '');
+                const m = doc.body.textContent.match(/\binto\s+([\w.\-\/]+)\s+from\s+([\w.\-\/]+)/);
+                if (m) {
+                    if (!baseBranch) baseBranch = m[1];
+                    if (!headBranch) headBranch = m[2];
                 }
             }
 
@@ -413,6 +540,71 @@
     }
 
     // =====================================================================
+    // Fetch CI status, tolerating both the modern and the legacy GitHub layouts.
+    //
+    // 1. Modern (2026-11+ and also current classic pages): the page renders a
+    //    per-commit "status-details" popover which returns every check run as
+    //    compact JSON. Prefer the URL the page itself embeds, then fall back to
+    //    building it from embedded JSON / the head commit.
+    // 2. Legacy deployments (older GHES) still expose `page_data/status_checks`.
+    //
+    // Returns { checks, pendingApprovalCount } or null when nothing worked.
+    // =====================================================================
+    async function fetchCiStatus(repo, prNumber, doc, prUrl, fetchHeaders) {
+        const normaliseCheck = (name, state, url) => ({
+            name: String(name || '').toLowerCase(),
+            state: String(state || '').toUpperCase(),
+            url: url || null,
+        });
+
+        // ── Source 1: status-details popover ──────────────────────────────
+        const embeddedRollup = [...doc.querySelectorAll('[data-deferred-details-content-url*="/commit/"]')]
+            .map(el => (el.getAttribute('data-deferred-details-content-url') || '').replace(/&amp;/g, '&'))
+            .map(url => url.match(/\/commit\/[^/]+\/[0-9a-f]{7,40}\/status-details[^"']*/i)?.[0])
+            .filter(Boolean);
+
+        const candidates = [];
+        for (const path of embeddedRollup) candidates.push(`https://github.com${path}`);
+
+        const headSha = findEmbeddedPullRequest(doc, prNumber)?.headSha || findHeadShaInDoc(doc);
+        if (headSha) {
+            candidates.push(`https://github.com/${repo}/commit/${headSha}/status-details?popover=true`);
+        }
+
+        for (const url of candidates) {
+            try {
+                const resp = await fetch(url, { headers: fetchHeaders });
+                if (!resp.ok) continue;
+                const json = await resp.json();
+                if (!json || !Array.isArray(json.checkRuns)) continue;
+
+                return {
+                    checks: json.checkRuns.map(c => normaliseCheck(c.name, c.state, c.targetUrl)),
+                    pendingApprovalCount: Number(json.pendingWorkflowApproval?.workflowsRequiringApprovalCount) || 0,
+                };
+            } catch (_) {}
+        }
+
+        // ── Source 2: legacy page_data endpoint (older deployments) ───────
+        try {
+            const resp = await fetch(`${prUrl}/page_data/status_checks`, { headers: fetchHeaders });
+            if (resp.ok) {
+                const json = await resp.json();
+                if (json && Array.isArray(json.statusChecks)) {
+                    return {
+                        checks: json.statusChecks
+                            .filter(c => c.displayName && (c.conclusion || c.state))
+                            .map(c => normaliseCheck(c.displayName, c.conclusion || c.state, c.targetUrl)),
+                        pendingApprovalCount: Number(json.pendingWorkflowApproval?.workflowsRequiringApprovalCount) || 0,
+                    };
+                }
+            }
+        } catch (_) {}
+
+        return null;
+    }
+
+    // =====================================================================
     // Fetch PR state + CI status (unchanged from original)
     // =====================================================================
     async function getPrStatus(repo, prNumber) {
@@ -422,7 +614,7 @@
         let doc = document;
         if (!isCurrentPage) {
             try {
-                const resp = await fetch(prUrl, { headers: { "Accept": "text/html" } });
+                const resp = await fetch(classicPullUrl(prUrl), { headers: { "Accept": "text/html" } });
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const html = await resp.text();
                 doc = new DOMParser().parseFromString(html, 'text/html');
@@ -441,15 +633,12 @@
 
         // Extract base branch from the same HTML we already have — no extra fetch needed.
         // Used by callers checking backport PR targets.
-        // Priority: DOM element → JSON script data (handles React-fetched HTML where elements may be absent)
-        const headerBadge = isCurrentPage
-            ? document.querySelector('#partial-discussion-header .State, .gh-header-meta [data-testid="state-badge"], [data-testid="state-badge"]')
-            : doc.querySelector('#partial-discussion-header .State, .gh-header-meta [data-testid="state-badge"]');
-        if (headerBadge) {
-            const text = headerBadge.textContent.toLowerCase();
-            if (text.includes('merged')) state = 'MERGED';
-            else if (text.includes('closed')) state = 'CLOSED';
-            else if (text.includes('open')) state = 'OPEN';
+        // Priority: state badge → embedded PR JSON → classic header JSON.
+        state = readStateBadge((isCurrentPage ? document : doc).querySelector(STATE_BADGE_SEL));
+
+        if (!state) {
+            const embedded = findEmbeddedPullRequest(doc, prNumber);
+            state = normalizePrState(embedded?.state);
         }
 
         if (!state) {
@@ -496,77 +685,78 @@
         };
         if (clientVersion) fetchHeaders["x-github-client-version"] = clientVersion;
 
-        try {
-            const apiResp = await fetch(`${prUrl}/page_data/status_checks`, { headers: fetchHeaders });
-            if (!apiResp.ok) throw new Error(`HTTP ${apiResp.status}`);
-
-            const jsonData = await apiResp.json();
-            let foundChecks = [];
-
-            if (jsonData && Array.isArray(jsonData.statusChecks)) {
-                jsonData.statusChecks.forEach(check => {
-                    const st = check.conclusion || check.state || "";
-                    if (check.displayName && st) {
-                        foundChecks.push({ name: check.displayName.toLowerCase(), state: st.toUpperCase(), url: check.targetUrl || null });
-                    }
-                });
-            }
-
-            if (foundChecks.length > 0) {
-                let run = 0, fail = 0, pass = 0;
-                let hasManagerCheck = false;
-                let hasApprovedManagerCheck = false;
-                let hasPendingManagerCheck = false;
-                let testAttentionUrl = null, mgrJumpUrl = null;
-                foundChecks.forEach(c => {
-                    const isMgr = c.name.includes("manager approval");
-                    const isPass = ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(c.state);
-                    const isFail = ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED'].includes(c.state);
-                    if (isMgr) {
-                        hasManagerCheck = true;
-                        mgrJumpUrl = c.url || mgrJumpUrl;
-                        if (isPass) hasApprovedManagerCheck = true;
-                        else hasPendingManagerCheck = true;
-                    } else {
-                        if (isFail) {
-                            fail++;
-                            if (!testAttentionUrl && c.url) testAttentionUrl = c.url;
-                        } else if (isPass) {
-                            pass++;
-                        } else {
-                            run++;
-                            if (!testAttentionUrl && c.url) testAttentionUrl = c.url;
-                        }
-                    }
-                });
-
-                const managerApproved = hasManagerCheck && hasApprovedManagerCheck && !hasPendingManagerCheck;
-                const managerStatus = !hasManagerCheck ? 'Not required' : (managerApproved ? 'Approved' : 'Waiting MA');
-
-                if (fail > 0) result.ciStatus = 'test_fail';
-                else if (run > 0) result.ciStatus = 'pending';
-                else if (hasManagerCheck && !managerApproved) result.ciStatus = 'ma_pending';
-                else result.ciStatus = 'success';
-
-                if (testAttentionUrl && testAttentionUrl.startsWith('/')) testAttentionUrl = `https://github.com${testAttentionUrl}`;
-                if (mgrJumpUrl && mgrJumpUrl.startsWith('/')) mgrJumpUrl = `https://github.com${mgrJumpUrl}`;
-
-                if (result.ciStatus === 'test_fail' || result.ciStatus === 'pending') {
-                    result.jumpUrl = testAttentionUrl || prUrl;
-                } else if (result.ciStatus === 'ma_pending') {
-                    result.jumpUrl = mgrJumpUrl || prUrl;
-                } else {
-                    result.jumpUrl = prUrl;
-                }
-
-                result.tooltip = `${getOpenPrStatusLabel(result.ciStatus)}\nJobs: ${pass} passed, ${fail} failed, ${run} running\nManager: ${managerStatus}`;
-            } else {
-                result.ciStatus = 'error';
-                result.tooltip = "No CI reported yet (Branch not deployed or Draft).";
-            }
-        } catch (e) {
+        // CI status source, newest first. GitHub's Nov 2026 redesign dropped
+        // `page_data/status_checks` (it 404s now) in favour of the commit status
+        // rollup popover, but older deployments still serve the legacy endpoint,
+        // so try the rollup first and keep the legacy call as a fallback.
+        const ciData = await fetchCiStatus(repo, prNumber, doc, prUrl, fetchHeaders);
+        if (!ciData) {
             result.ciStatus = 'error';
-            result.tooltip = `Failed to fetch CI: ${e.message}`;
+            result.tooltip = 'Could not load CI status for this PR.';
+            return result;
+        }
+
+        const foundChecks = ciData.checks;
+        const pendingApprovalCount = ciData.pendingApprovalCount;
+
+        if (foundChecks.length > 0) {
+            let run = 0, fail = 0, pass = 0;
+            let hasManagerCheck = false;
+            let hasApprovedManagerCheck = false;
+            let hasPendingManagerCheck = false;
+            let testAttentionUrl = null, mgrJumpUrl = null;
+            foundChecks.forEach(c => {
+                const isMgr = c.name.includes("manager approval");
+                const isPass = ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(c.state);
+                const isFail = ['FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED'].includes(c.state);
+                if (isMgr) {
+                    hasManagerCheck = true;
+                    mgrJumpUrl = c.url || mgrJumpUrl;
+                    if (isPass) hasApprovedManagerCheck = true;
+                    else hasPendingManagerCheck = true;
+                } else {
+                    if (isFail) {
+                        fail++;
+                        if (!testAttentionUrl && c.url) testAttentionUrl = c.url;
+                    } else if (isPass) {
+                        pass++;
+                    } else {
+                        run++;
+                        if (!testAttentionUrl && c.url) testAttentionUrl = c.url;
+                    }
+                }
+            });
+
+            const managerApproved = hasManagerCheck && hasApprovedManagerCheck && !hasPendingManagerCheck;
+            const managerStatus = !hasManagerCheck ? 'Not required' : (managerApproved ? 'Approved' : 'Waiting MA');
+
+            if (fail > 0) result.ciStatus = 'test_fail';
+            else if (run > 0) result.ciStatus = 'pending';
+            else if (hasManagerCheck && !managerApproved) result.ciStatus = 'ma_pending';
+            else if (pendingApprovalCount > 0) result.ciStatus = 'pending';
+            else result.ciStatus = 'success';
+
+            if (testAttentionUrl && testAttentionUrl.startsWith('/')) testAttentionUrl = `https://github.com${testAttentionUrl}`;
+            if (mgrJumpUrl && mgrJumpUrl.startsWith('/')) mgrJumpUrl = `https://github.com${mgrJumpUrl}`;
+
+            if (result.ciStatus === 'test_fail' || result.ciStatus === 'pending') {
+                result.jumpUrl = testAttentionUrl || prUrl;
+            } else if (result.ciStatus === 'ma_pending') {
+                result.jumpUrl = mgrJumpUrl || prUrl;
+            } else {
+                result.jumpUrl = prUrl;
+            }
+
+            const waiting = pendingApprovalCount > 0
+                ? `\nWaiting for maintainer approval: ${pendingApprovalCount} workflow(s)`
+                : '';
+            result.tooltip = `${getOpenPrStatusLabel(result.ciStatus)}\nJobs: ${pass} passed, ${fail} failed, ${run} running\nManager: ${managerStatus}${waiting}`;
+        } else if (pendingApprovalCount > 0) {
+            result.ciStatus = 'pending';
+            result.tooltip = `RUNNING\nWaiting for maintainer approval: ${pendingApprovalCount} workflow(s)`;
+        } else {
+            result.ciStatus = 'error';
+            result.tooltip = "No CI reported yet (Branch not deployed or Draft).";
         }
 
         return result;
@@ -578,10 +768,13 @@
     // =====================================================================
     function getBackportBranchesFromLabels() {
         const names = new Set();
-        const sidebar = document.querySelector(SIDEBAR_SEL);
+        const sidebar = findSidebar();
         if (!sidebar) return [];
 
-        // GitHub uses several DOM structures across UI versions; try them all
+        // GitHub uses several DOM structures across UI versions; try them all.
+        // Overview view: label tokens are <a class="... IssueLabel ..."> inside
+        // <section aria-label="Labels">, and carry the label in a text or
+        // data-name attribute (or only in the link text).
         const selectors = [
             '[data-testid="sidebar-labels"] a[data-name]',
             '[data-testid="labels-section"] a[data-name]',
@@ -589,11 +782,15 @@
             '.js-issue-labels a[data-name]',
             '.IssueLabel[data-name]',
             'a[href*="/labels/backport"]',
+            'section[aria-label="Labels"] a[class*="IssueLabel"]',
+            'section[aria-label="Labels"] a[href*="label%3A"]',
+            'a[class*="IssueLabel"]',
         ];
 
         for (const sel of selectors) {
             sidebar.querySelectorAll(sel).forEach(el => {
-                const raw = (el.getAttribute('data-name') || el.textContent || '').trim();
+                const raw = (el.getAttribute('data-name') || el.getAttribute('text') ||
+                    el.getAttribute('title') || el.textContent || '').trim();
                 // Decode URL-encoded names (e.g. backport%2F3.9.x)
                 let name = raw;
                 try { name = decodeURIComponent(raw.replace(/\+/g, ' ')); } catch (_) {}
@@ -661,7 +858,7 @@
         const linkMentionsBackport = (link) => hasBackportToken(getLinkText(link));
 
         // Source 1: comments mentioning "backport"
-        document.querySelectorAll('.comment-body, [data-testid="markdown-body"]').forEach(comment => {
+        document.querySelectorAll(COMMENT_BODY_SEL).forEach(comment => {
             if (!/backport/i.test(comment.textContent)) return;
             const textMatch = comment.textContent.match(BRANCH_IN_TEXT);
             const textBranch = (textMatch && !textMatch[1].startsWith('#')) ? textMatch[1] : null;
@@ -709,49 +906,48 @@
         const seen    = new Set();
         const results = [];
 
+        const addResult = (id, url, title) => {
+            if (!id || String(id) === String(originalPrNumber) || seen.has(String(id))) return;
+            seen.add(String(id));
+            const bm = (title || '').match(BRANCH_FROM_TITLE);
+            results.push({
+                id: String(id),
+                url,
+                branch: bm ? bm[1] : null,
+                backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
+            });
+        };
+
         const parsePage = (html) => {
             const doc = new DOMParser().parseFromString(html, 'text/html');
 
-            // Preferred: GitHub now renders the PR list as a React app; results
-            // live in an embedded JSON payload instead of <a> elements.
-            doc.querySelectorAll('script[type="application/json"]').forEach(script => {
-                if (!script.textContent.includes('repoPullsDashboardContentRoute')) return;
+            // New pull-request list is React-rendered: results live in the
+            // embedded JSON payload instead of server-rendered anchors.
+            for (const script of doc.querySelectorAll('script[type="application/json"]')) {
+                const text = script.textContent || '';
+                if (!text.includes('repoPullsDashboardContentRoute')) continue;
+                let entries = null;
                 try {
-                    const route = JSON.parse(script.textContent).payload.repoPullsDashboardContentRoute;
-                    (route.results || []).forEach(r => {
-                        const prNum = String(r.number);
-                        if (prNum === String(originalPrNumber) || seen.has(prNum)) return;
-                        const title = r.title || '';
-                        seen.add(prNum);
-                        const bm = title.match(BRANCH_FROM_TITLE);
-                        results.push({
-                            id: prNum,
-                            url: r.permalink || `https://github.com/${repo}/pull/${prNum}`,
-                            branch: bm ? bm[1] : null,
-                            backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
-                        });
-                    });
+                    entries = JSON.parse(text)?.payload?.repoPullsDashboardContentRoute?.results;
                 } catch (_) {}
-            });
+                if (!Array.isArray(entries)) continue;
+                for (const entry of entries) {
+                    const url = entry.permalink || (entry.number ? buildPullUrl(repo, entry.number) : null);
+                    if (!url) continue;
+                    addResult(entry.number, url, entry.title);
+                }
+            }
 
-            // Fallback: server-rendered <a> links (older GitHub UI).
+            // Classic server-rendered list still ships plain anchors.
             doc.querySelectorAll('a[href*="/pull/"]').forEach(link => {
                 const m = link.href.match(/\/pull\/(\d+)/);
                 if (!m) return;
-                const prNum = m[1];
-                if (prNum === String(originalPrNumber) || seen.has(prNum)) return;
-                const title = link.textContent.trim();
-                seen.add(prNum);
-                const bm = title.match(BRANCH_FROM_TITLE);
+                let url = buildPullUrl(repo, m[1]);
                 try {
                     const u = new URL(link.href);
-                    results.push({
-                        id: prNum,
-                        url: `${u.origin}${u.pathname}`,
-                        branch: bm ? bm[1] : null,
-                        backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
-                    });
+                    url = `${u.origin}${u.pathname}`;
                 } catch (_) {}
+                addResult(m[1], url, link.textContent.trim());
             });
         };
 
@@ -813,16 +1009,24 @@
     }
 
     async function findOriginalPrForBackport(repo, currentPrNumber) {
-        const firstComment = document.querySelector('.comment-body, [data-testid="markdown-body"]');
+        const firstComment = document.querySelector(FIRST_COMMENT_SEL);
         const localCandidate = findOriginalPrInCommentRoot(firstComment, repo, currentPrNumber);
         if (localCandidate) return localCandidate;
 
         try {
-            const resp = await fetch(buildPullUrl(repo, currentPrNumber), { headers: { Accept: 'text/html' } });
+            const resp = await fetch(classicPullUrl(buildPullUrl(repo, currentPrNumber)), { headers: { Accept: 'text/html' } });
             if (!resp.ok) return null;
             const html = await resp.text();
             const doc = new DOMParser().parseFromString(html, 'text/html');
-            const remoteFirstComment = doc.querySelector('.comment-body, [data-testid="markdown-body"]');
+            let remoteFirstComment = doc.querySelector(FIRST_COMMENT_SEL);
+            if (!remoteFirstComment) {
+                // Overview view keeps the PR body only in the embedded JSON payload.
+                const description = findPrDescriptionHtml(doc);
+                if (description) {
+                    remoteFirstComment = doc.createElement('div');
+                    remoteFirstComment.innerHTML = description;
+                }
+            }
             return findOriginalPrInCommentRoot(remoteFirstComment, repo, currentPrNumber);
         } catch (_) {
             return null;
@@ -832,16 +1036,15 @@
     // Fast state check for the PR we're currently viewing — reads the live DOM
     // directly instead of re-serialising + re-parsing the entire page HTML.
     function getMainPRStateFromDOM() {
-        const badge = document.querySelector(
-            '#partial-discussion-header .State, ' +
-            '[data-testid="state-badge"], ' +
-            '.gh-header-meta .State'
-        );
-        if (!badge) return null;
-        const t = badge.textContent.toLowerCase();
-        if (t.includes('merged')) return 'MERGED';
-        if (t.includes('closed')) return 'CLOSED';
-        if (t.includes('open'))   return 'OPEN';
+        const badge = document.querySelector(STATE_BADGE_SEL);
+        const fromBadge = readStateBadge(badge);
+        if (fromBadge) return fromBadge;
+
+        // No badge yet (React still hydrating): use the embedded PR JSON.
+        const currentPr = parseGithubUrl(window.location.href);
+        const embedded = findEmbeddedPullRequest(document, currentPr?.prNumber);
+        const embeddedState = normalizePrState(embedded && embedded.state);
+        if (embeddedState) return embeddedState;
         return null;
     }
 
@@ -938,8 +1141,12 @@
         }
 
         const roots = [
-            document.querySelector(SIDEBAR_SEL),
-            document.querySelector('#discussion_bucket, [data-testid="issue-viewer"], [data-testid="issue-body"]'),
+            findSidebar(),
+            document.querySelector(
+                '#discussion_bucket, [data-testid="issue-viewer"], [data-testid="issue-body"], ' +
+                'section[aria-label="Description"], [data-testid="timeline-item"], ' +
+                'main, [role="main"]'
+            ),
         ].filter(Boolean);
 
         if (roots.length === 0) {
@@ -976,6 +1183,10 @@
     // =====================================================================
     async function attemptAutoScan(retryCount, prContext, options = {}) {
         const keepExistingUi = options.keepExistingUi === true;
+        // Snapshot the generation: if the user navigates away mid-scan, every
+        // later write is dropped instead of rendering the wrong PR's data.
+        const generation = options.generation ?? scanGeneration;
+        const stale = () => generation !== scanGeneration;
         const currentRepoData = parseGithubUrl(window.location.href);
         if (!currentRepoData) return;
 
@@ -987,6 +1198,7 @@
 
             const found = [];
             const originalPr = await findOriginalPrForBackport(repo, prNumber);
+            if (stale()) return;
             if (originalPr && !found.some(f => f.url === originalPr.url)) {
                 found.push({ branch: 'Original PR', url: originalPr.url, id: originalPr.id });
             }
@@ -1007,6 +1219,7 @@
                     const parsed = parseGithubUrl(pr.url);
                     if (!parsed) continue;
                     const info = await getPrStatus(parsed.repo, parsed.prNumber);
+                    if (stale()) return;
                     Object.assign(pr, { merged: info.merged, closed: info.closed, ciStatus: info.ciStatus, jumpUrl: info.jumpUrl, tooltip: info.tooltip });
                     if (!keepExistingUi) {
                         backportData = nextData;
@@ -1014,12 +1227,15 @@
                     }
                 }
 
+                if (stale()) return;
                 backportData = nextData;
                 renderListUI();
             } else if (retryCount < 6) {
                 await waitBeforeRetry(retryCount);
-                return attemptAutoScan(retryCount + 1, prContext, options);
+                if (stale()) return;
+                return attemptAutoScan(retryCount + 1, prContext, { ...options, generation });
             } else {
+                if (stale()) return;
                 const root = document.getElementById('backport-ui-root');
                 if (root) root.innerHTML = `<div class="color-fg-muted f6">No original PR found.</div>`;
             }
@@ -1039,6 +1255,7 @@
         if (!domState) {
             // DOM not ready yet — fall back to fetch (should be rare)
             const mainPrInfo = await getPrStatus(repo, prNumber);
+            if (stale()) return;
             lastPrState = mainPrInfo.state;
             if (mainPrInfo.state !== 'MERGED') {
                 const root = document.getElementById('backport-ui-root');
@@ -1059,6 +1276,7 @@
         if (labelBranches.length === 0 && linked.length === 0) {
             ({ labelBranches, linked } = await waitForBackportDomSignals(prNumber));
         }
+        if (stale()) return;
 
         // 3. Seed dataMap from labels — all start as "missing" until we find a PR
         const dataMap = new Map();
@@ -1072,7 +1290,7 @@
         }
 
         const renderPendingRows = () => {
-            if (keepExistingUi) return;
+            if (keepExistingUi || stale()) return;
             syncRenderableBackportData(dataMap, false, true);
             if (backportData.length > 0) renderListUI();
         };
@@ -1089,6 +1307,7 @@
             if (!parsed) return;
 
             const info   = await getPrStatus(parsed.repo, parsed.prNumber);
+            if (stale()) return;
             if (!info.isBackportPr) return;
             const branch = candidate.branch || info.baseBranch;
 
@@ -1110,11 +1329,13 @@
         //       but do have a real backport PR — these would be silently skipped
         //       if we only ran this fallback when labeled entries were missing.
         const searchHits = await searchHitsPromise;
+        if (stale()) return;
 
         await Promise.all(searchHits.map(async (candidate) => {
             const parsed = parseGithubUrl(candidate.url);
             if (!parsed) return;
             const info   = await getPrStatus(parsed.repo, parsed.prNumber);
+            if (stale()) return;
             if (!info.isBackportPr) return;
             const branch = candidate.branch || info.baseBranch;
             if (!branch) return;
@@ -1126,6 +1347,7 @@
                 if (backportData.length > 0) renderListUI();
             }
         }));
+        if (stale()) return;
 
         if (dataMap.size === 0) {
             const root = document.getElementById('backport-ui-root');
@@ -1151,6 +1373,10 @@
     function renderListUI() {
         const root = document.getElementById('backport-ui-root');
         if (!root) return;
+        // Defence in depth: never paint a stale scan's rows into a section that
+        // belongs to a different page generation.
+        const owner = root.closest('#backport-tracker-section');
+        if (owner && owner.getAttribute('data-generation') !== String(scanGeneration)) return;
         root.innerHTML = "";
 
         const list = document.createElement('div');
@@ -1191,12 +1417,12 @@
 
             if (pr.missing) {
                 iconDiv.innerHTML =
-                    `<span style="color:var(--color-attention-fg);border:1px solid var(--color-attention-emphasis);padding:1px 5px;border-radius:2em;font-size:0.85em;">Missing</span>`;
+                    `<span style="color:var(--fgColor-attention, var(--color-attention-fg));border:1px solid var(--borderColor-attention-emphasis, var(--color-attention-emphasis));padding:1px 5px;border-radius:2em;font-size:0.85em;">Missing</span>`;
             } else if (!pr.hasPR) {
                 iconDiv.innerHTML = OCTICONS.sync.replace('octicon-sync', 'octicon-sync anim-rotate');
             } else if (pr.merged) {
                 iconDiv.innerHTML =
-                    `<span class="Label Label--secondary mr-1" style="background:var(--color-done-subtle);color:var(--color-done-fg);">Merged</span>${OCTICONS.check}`;
+                    `<span class="Label Label--secondary mr-1" style="background:var(--bgColor-done-muted, var(--color-done-subtle));color:var(--fgColor-done, var(--color-done-fg));">Merged</span>${OCTICONS.check}`;
             } else if (pr.closed) {
                 iconDiv.innerHTML = `<span style="opacity:0.5">${OCTICONS.x}</span>`;
             } else {
@@ -1294,7 +1520,7 @@
     //   unmerged – only open PRs + missing entries (i.e., still pending work)
     // =====================================================================
     function copyToClipboard(mode, btn) {
-        const titleElem = document.querySelector('.js-issue-title, .markdown-title');
+        const titleElem = document.querySelector('h1 .markdown-title, h1 [data-component="Text"], .js-issue-title, .markdown-title');
         const title     = titleElem ? titleElem.innerText.trim() : 'PR';
 
         let items;
@@ -1319,17 +1545,47 @@
             return `[${status}] ${pr.branch}: ${pr.url}`;
         });
 
-        const text = mode === 'unmerged'
-            ? `${title}\n${lines.join('\n')}`
-            : `${title}\n${lines.join('\n')}`;
+        const text = `${title}\n${lines.join('\n')}`;
+        const defaultLabel = mode === 'unmerged' ? 'Copy unmerged' : 'Copy summary';
 
-        navigator.clipboard.writeText(text).then(() => {
-            if (btn) {
-                const orig = btn.textContent;
-                btn.textContent = 'Copied!';
-                setTimeout(() => { btn.textContent = orig; }, 1500);
-            }
-        });
+        const flash = (label) => {
+            if (!btn) return;
+            btn.textContent = label;
+            setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
+        };
+
+        copyTextSecurely(text).then(flash.bind(null, 'Copied!')).catch(() => flash('Copy failed'));
+    }
+
+    // Clipboard helpers. `navigator.clipboard` can be missing (insecure origin,
+    // older Firefox) and its promise rejects when the document isn't focused or
+    // the user blocked the permission — both used to fail silently, leaving the
+    // button showing no feedback at all.
+    async function copyTextSecurely(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            try {
+                await navigator.clipboard.writeText(text);
+                return;
+            } catch (_) {}
+        }
+        if (copyTextViaExecCommand(text)) return;
+        throw new Error('clipboard unavailable');
+    }
+
+    function copyTextViaExecCommand(text) {
+        try {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', '');
+            area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
+            document.body.appendChild(area);
+            area.select();
+            const okCopy = document.execCommand('copy');
+            area.remove();
+            return okCopy;
+        } catch (_) {
+            return false;
+        }
     }
 
     // =====================================================================
@@ -1337,7 +1593,6 @@
     // MutationObserver-based startup: fires the moment React renders the
     // sidebar and base-branch elements — no fixed-delay retry loops needed.
     // =====================================================================
-    const SIDEBAR_SEL = '.Layout-sidebar, #partial-discussion-sidebar, [id="pr-conversation-sidebar"], [data-testid="sidebar"]';
     let domObserver = null;
     let sidebarObserver = null;
 
@@ -1397,7 +1652,12 @@
     }
 
     async function init() {
-        if (isScanning) return;
+        if (isScanning) {
+            // A scan for the previous page may still be in flight. Never drop
+            // the navigation: come back once that scan has released the lock.
+            if (window.location.pathname !== lastUrl) scheduleInitRetry(300);
+            return;
+        }
         clearInitRetryTimer();
 
         // Compare pathname only — ignore hash/query so GitHub SPA URL decorations
@@ -1407,6 +1667,7 @@
         const urlChanged = currentUrl !== lastUrl;
 
         if (urlChanged) {
+            scanGeneration++;   // invalidate any scan still running for the old page
             lastUrl = currentUrl; lastPrState = ""; lastPrContext = null; backportData = []; lastScanSettled = false;
             needsSectionRestore = false;
             hovercardFetched = false;
@@ -1417,7 +1678,7 @@
             const old = document.getElementById('backport-tracker-section');
             if (old) old.remove();
         }
-        const sidebar = document.querySelector(SIDEBAR_SEL);
+        const sidebar = findSidebar();
 
         // Need a sidebar to prepend into — if not present yet, wait for it
         if (!sidebar) {
@@ -1454,12 +1715,23 @@
 
         const section = document.createElement('div');
         section.id = 'backport-tracker-section';
-        section.className = 'discussion-sidebar-item';
         section.setAttribute('data-backport-tracker', 'true');
-        section.style.cssText = "border-bottom:1px solid var(--color-border-muted);padding-bottom:12px;margin-bottom:4px;";
+        // Tag the section with the scan generation it belongs to, so a scan that
+        // started on a previous page can recognise it must not paint here.
+        section.setAttribute('data-generation', String(scanGeneration));
+        if (sidebar.getAttribute('data-testid') === 'sticky-sidebar') {
+            // Match the Overview sidebar's <section data-overview-sidebar-item>
+            // structure so it inherits the same spacing and styling.
+            section.setAttribute('data-overview-sidebar-item', 'true');
+            section.setAttribute('aria-label', sidebarTitle);
+        } else {
+            section.className = 'discussion-sidebar-item';
+        }
+        section.style.cssText = "border-bottom:1px solid var(--borderColor-muted, var(--color-border-muted));padding-bottom:12px;margin-bottom:4px;";
 
         const heading = document.createElement('div');
         heading.className = "discussion-sidebar-heading text-bold mb-2 d-flex flex-items-center";
+        heading.style.cssText = "font-size:12px;font-weight:600;";
 
         heading.innerHTML = `${OCTICONS.branch} <span class="ml-1 flex-auto">${sidebarTitle}</span>`;
 
@@ -1552,9 +1824,20 @@
     init();
     setInterval(() => {
         if (!shouldRunSafetyPoll()) return;
-        if (lastPrContext && lastPrContext.isBackport) return;
+        // On backport PRs, only skip the rescan while our section is still in
+        // the DOM. Switching between Overview and the classic view keeps the
+        // pathname but swaps the sidebar, so we must re-inject when it's gone.
+        if (lastPrContext && lastPrContext.isBackport
+            && window.location.pathname === lastUrl
+            && document.getElementById('backport-tracker-section')) return;
         init();
     }, 5000); // safety-net poll
+
+    // The React PR UI can navigate client-side without firing Turbo events,
+    // so also watch the pathname directly.
+    setInterval(() => {
+        if (window.location.pathname !== lastUrl) onNav();
+    }, 1000);
 
     // Fast SPA navigation detection.
     // GitHub uses Turbo — these events fire when React renders new page content.
