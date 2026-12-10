@@ -1152,12 +1152,19 @@
             if (!parsed) return;
 
             const info   = await getPrStatus(parsed.repo, parsed.prNumber);
-            if (!info.isBackportPr) return;
+            if (!info.isBackportPr) {
+                if (DEBUG) console.log(`${PREFIX} linked #${candidate.id}: skipped, not a backport PR`);
+                return;
+            }
             const branch = candidate.branch || info.baseBranch;
 
-            if (!branch) return; // can't determine branch — skip
+            if (!branch) { // can't determine branch — skip
+                if (DEBUG) console.log(`${PREFIX} linked #${candidate.id}: skipped, no branch resolved`);
+                return;
+            }
 
             candidate.titleMatch = isDirectBackportTitle(info.title, mainPrTitle);
+            if (DEBUG) console.log(`${PREFIX} linked #${candidate.id}: branch=${branch} titleMatch=${candidate.titleMatch} title="${info.title}"`);
             upsertBranchEntry(dataMap, branch, candidate, info);
 
             if (!keepExistingUi) {
@@ -1179,11 +1186,18 @@
             const parsed = parseGithubUrl(candidate.url);
             if (!parsed) return;
             const info   = await getPrStatus(parsed.repo, parsed.prNumber);
-            if (!info.isBackportPr) return;
+            if (!info.isBackportPr) {
+                if (DEBUG) console.log(`${PREFIX} search #${candidate.id}: skipped, not a backport PR`);
+                return;
+            }
             const branch = candidate.branch || info.baseBranch;
-            if (!branch) return;
+            if (!branch) {
+                if (DEBUG) console.log(`${PREFIX} search #${candidate.id}: skipped, no branch resolved`);
+                return;
+            }
 
             candidate.titleMatch = isDirectBackportTitle(info.title, mainPrTitle);
+            if (DEBUG) console.log(`${PREFIX} search #${candidate.id}: branch=${branch} titleMatch=${candidate.titleMatch} title="${info.title}"`);
             upsertBranchEntry(dataMap, branch, candidate, info);
 
             if (!keepExistingUi) {
