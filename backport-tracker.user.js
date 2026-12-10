@@ -252,7 +252,18 @@
     }
 
     function findPrTitleInDoc(rootDoc, prNumber) {
-        const titleEl = rootDoc.querySelector('.js-issue-title, [data-testid="issue-title"], .markdown-title');
+        // Canonical React payload first: it is scoped to the PR number and
+        // immune to timeline cross-reference cards, whose link text shares
+        // class names with the header title and contains OTHER PRs' titles
+        // (e.g. "[backport -> X] <other title> #other-number").
+        const reactPr = findReactPullRequest(rootDoc, prNumber);
+        if (reactPr && typeof reactPr.title === 'string' && reactPr.title.trim()) {
+            return reactPr.title.trim();
+        }
+
+        // Header-only selectors. Do NOT add .markdown-title here: on React
+        // pages it also matches timeline event bodies.
+        const titleEl = rootDoc.querySelector('.js-issue-title, [data-testid="issue-title"]');
         if (titleEl) {
             const title = titleEl.textContent.trim();
             if (title) return title;
@@ -293,7 +304,16 @@
             .replace(/\s+/g, ' ')
             .toLowerCase();
 
-        return normalize(stripped) === normalize(orig);
+        if (normalize(stripped) === normalize(orig)) return true;
+
+        // Tolerate timeline pollution: a trailing bare "#123" appended to the
+        // title when the text came from a cross-reference card.
+        const polluted = stripped.replace(/\s+#\d+\s*$/, '');
+        if (polluted !== stripped) {
+            return normalize(polluted) === normalize(orig);
+        }
+
+        return false;
     }
 
     function getOpenPrStatusLabel(ciStatus) {
@@ -1373,7 +1393,7 @@
     //   unmerged – only open PRs + missing entries (i.e., still pending work)
     // =====================================================================
     function copyToClipboard(mode, btn) {
-        const titleElem = document.querySelector('.js-issue-title, .markdown-title');
+        const titleElem = document.querySelector('.js-issue-title, [data-testid="issue-title"]');
         const title     = titleElem ? titleElem.innerText.trim() : 'PR';
 
         let items;
