@@ -27,7 +27,7 @@
     let hovercardFetched = false; // reset on URL change; prevents repeated failing requests
     let lastScanSettled = false;
     const PREFIX = "[Backport Tracker]";
-    const DEBUG = false;
+    const DEBUG = true;
 
     // =====================================================================
     // Icons
