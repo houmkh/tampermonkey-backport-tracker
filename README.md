@@ -63,7 +63,8 @@ PR title
 ## Repository Files
 
 - `backport-tracker.user.js`: the userscript itself.
-- `backport-tracker-summary.md`: implementation notes and internal behavior summary.
+- `backport-tracker-summary.md`: implementation notes and internal behavior summary (English).
+- `backport-tracker-summary-zh.md`: the same summary in Chinese.
 
 ## Release Workflow
 
