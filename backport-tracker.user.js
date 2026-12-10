@@ -1393,8 +1393,12 @@
     //   unmerged – only open PRs + missing entries (i.e., still pending work)
     // =====================================================================
     function copyToClipboard(mode, btn) {
-        const titleElem = document.querySelector('.js-issue-title, [data-testid="issue-title"]');
-        const title     = titleElem ? titleElem.innerText.trim() : 'PR';
+        // Reuse the same title lookup as the scan logic: the React payload is
+        // PR-scoped and immune to timeline cross-reference card text, while
+        // header DOM selectors only match on pages that still render them.
+        const currentPr = parseGithubUrl(window.location.href);
+        const title = (currentPr && findPrTitleInDoc(document, currentPr.prNumber))
+            || 'PR';
 
         let items;
         if (mode === 'unmerged') {
