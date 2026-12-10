@@ -49,7 +49,7 @@
 候选 PR 被收集后，会发起 fetch 获取其自身页面，提取真实的 title / head branch / base branch，只有通过 `isBackportPrCandidate` 判定的 PR 才真正入表。
 
 ### 兜底：GitHub PR 搜索
-同时对 `/{repo}/pulls?q=is:pr {prNumber}` 发起搜索请求（open/merged/closed 各一条），补充 timeline 被翻页折叠时漏掉的 backport PR。
+同时对 `/{repo}/pulls?q=is:pr {prNumber}` 发起搜索请求（open/merged/closed 各一条），补充 timeline 被翻页折叠时漏掉的 backport PR。此外还会按原 PR 标题再搜一次（`is:pr "<标题>" in:title`），用于发现手动创建、从未产生 cross-reference 的 backport PR（例如自动 cherry-pick 失败后手动补建的场景）。搜索结果直接携带候选标题，标题匹配不依赖二次 fetch。
 
 ---
 

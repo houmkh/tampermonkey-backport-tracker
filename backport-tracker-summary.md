@@ -49,7 +49,7 @@ Candidates are collected from the current main PR page via three sources; only P
 Each collected candidate is fetched to read its real title / head branch / base branch; only PRs passing `isBackportPrCandidate` enter the table.
 
 ### Fallback: GitHub PR search
-In parallel, issue search requests against `/{repo}/pulls?q=is:pr {prNumber}` (one each for open/merged/closed) to catch backport PRs lost to paginated/collapsed timeline events.
+In parallel, issue search requests against `/{repo}/pulls?q=is:pr {prNumber}` (one each for open/merged/closed) to catch backport PRs lost to paginated/collapsed timeline events. A second query searches the original PR's title (`is:pr "<title>" in:title`), which finds manually created backports — e.g. after an automated cherry-pick failure — that produced no cross-reference at all. Search results carry the candidate title, so title matching does not depend on a second fetch.
 
 ---
 

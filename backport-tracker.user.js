@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Backport Tracker
 // @namespace    http://tampermonkey.net/
-// @version      3.3
+// @version      3.4
 // @description  Track backport PR status; detect label/PR gaps; copy unmerged
 // @author       Stella
 // @match        https://github.com/*/*/pull/*
@@ -732,8 +732,12 @@
     // Fallback: search the repo's PR list for backport PRs mentioning the
     // original PR number. Used when cross-reference timeline events are
     // paginated/collapsed and therefore absent from the DOM.
+    // Also searches by the original PR's title: manually created backports
+    // (e.g. after an automated cherry-pick failure) may have no cross-
+    // reference at all, but their "[backport -> branch] <original title>"
+    // titles are found by a title search.
     // =====================================================================
-    async function fetchBackportPRsFromSearch(repo, originalPrNumber) {
+    async function fetchBackportPRsFromSearch(repo, originalPrNumber, originalTitle) {
         const BRANCH_FROM_TITLE = /\[backport\s*(?:(?:->|→|:)\s*)?([\w.\-\/]+)\]/i;
         const seen    = new Set();
         const results = [];
@@ -756,6 +760,7 @@
                         results.push({
                             id: prNum,
                             url: r.permalink || `https://github.com/${repo}/pull/${prNum}`,
+                            title,
                             branch: bm ? bm[1] : null,
                             backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
                         });
@@ -777,6 +782,7 @@
                     results.push({
                         id: prNum,
                         url: `${u.origin}${u.pathname}`,
+                        title,
                         branch: bm ? bm[1] : null,
                         backportHint: hasBackportToken(title) || hasBackportToken(bm ? bm[1] : null),
                     });
@@ -784,13 +790,26 @@
             });
         };
 
-        const base = `https://github.com/${repo}/pulls?q=is%3Apr+${originalPrNumber}`;
-        await Promise.all(['+is%3Aopen', '+is%3Amerged', '+is%3Aclosed'].map(async state => {
+        const queries = [
+            // PRs whose body/title reference the original PR number.
+            `https://github.com/${repo}/pulls?q=is%3Apr+${originalPrNumber}`,
+        ];
+        // PRs whose title carries the original title inside a
+        // "[backport -> branch]" prefix — finds manually created backports
+        // that never cross-referenced the original PR.
+        const titleQuery = String(originalTitle || '').trim();
+        if (titleQuery) {
+            queries.push(
+                `https://github.com/${repo}/pulls?q=is%3Apr+${encodeURIComponent(`"${titleQuery.replace(/"/g, '')}"`)}+in%3Atitle`
+            );
+        }
+
+        await Promise.all(queries.flatMap(q => ['+is%3Aopen', '+is%3Amerged', '+is%3Aclosed'].map(async state => {
             try {
-                const resp = await fetch(base + state, { headers: { Accept: 'text/html' } });
+                const resp = await fetch(q + state, { headers: { Accept: 'text/html' } });
                 if (resp.ok) parsePage(await resp.text());
             } catch (_) {}
-        }));
+        })));
 
         if (DEBUG) console.log(`${PREFIX} search fallback found ${results.length} backport PR(s)`);
         return results;
@@ -1087,10 +1106,11 @@
         lastPrState = 'MERGED';
 
         // Title of this merged PR, used to tell direct backports (bare title
-        // matches ours) from unrelated PRs that merely mention us.
+        // matches ours) from unrelated PRs that merely mention us, and to
+        // search for manually created backports by title.
         const mainPrTitle = findPrTitleInDoc(document, prNumber);
 
-        const searchHitsPromise = fetchBackportPRsFromSearch(repo, prNumber);
+        const searchHitsPromise = fetchBackportPRsFromSearch(repo, prNumber, mainPrTitle);
 
         // 2. Get label branches (expected targets) + linked PRs from DOM
         let { labelBranches, linked } = getBackportDomSignals(prNumber);
