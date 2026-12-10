@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Backport Tracker
 // @namespace    http://tampermonkey.net/
-// @version      3.2
+// @version      3.3
 // @description  Track backport PR status; detect label/PR gaps; copy unmerged
 // @author       Stella
 // @match        https://github.com/*/*/pull/*
@@ -265,6 +265,35 @@
         return hasBackportToken(identity?.title)
             || hasBackportToken(identity?.headBranch)
             || isBackportBaseBranch(identity?.baseBranch);
+    }
+
+    // Strip a leading "[backport -> branch]" / "[backport: branch]" /
+    // "[backport branch]" prefix from a PR title, returning the bare title.
+    function stripBackportTitlePrefix(title) {
+        const raw = String(title || '');
+        return raw.replace(/^\s*\[backport\s*(?:->|→|:)?\s*[\w.\-\/]*\s*\]\s*/i, '');
+    }
+
+    // True when candidateTitle is a backport OF originalTitle — i.e. its
+    // bare title (prefix removed) matches the original PR's title. Used to
+    // prefer the direct backport over unrelated PRs that merely mention us
+    // (their own backport titles would otherwise grab our branch slot).
+    function isDirectBackportTitle(candidateTitle, originalTitle) {
+        const orig = String(originalTitle || '').trim();
+        if (!orig) return false;
+
+        // A candidate without a backport prefix is never a direct backport.
+        if (!hasBackportToken(candidateTitle)) return false;
+
+        const stripped = stripBackportTitlePrefix(candidateTitle).trim();
+        if (!stripped) return false;
+
+        const normalize = (s) => s
+            .replace(/\s*\(#\d+\)\s*$/, '')  // trailing "(#123)" suffix
+            .replace(/\s+/g, ' ')
+            .toLowerCase();
+
+        return normalize(stripped) === normalize(orig);
     }
 
     function getOpenPrStatusLabel(ciStatus) {
@@ -880,12 +909,19 @@
         return Number.parseInt(candidate?.id, 10) || 0;
     }
 
-    function shouldReplaceBranchEntry(currentEntry, nextInfo, nextCandidate) {
+    function shouldReplaceBranchEntry(currentEntry, nextInfo, nextCandidate, nextTitleMatch) {
         if (!currentEntry || !currentEntry.hasPR) return true;
 
         const currentPrNumber = getPrNumberValue(currentEntry);
         const nextPrNumber = getPrNumberValue(nextCandidate);
         if (nextPrNumber === currentPrNumber) return true;
+
+        // A candidate whose bare title matches the original PR's title is the
+        // direct backport for this branch; it always wins over unrelated PRs
+        // that merely mention us (their backport titles otherwise steal the
+        // branch slot via cross-references, e.g. "Depends on #25631" bodies).
+        if (nextTitleMatch && !currentEntry.titleMatch) return true;
+        if (currentEntry.titleMatch && !nextTitleMatch) return false;
 
         const currentRank = getStateRank(currentEntry);
         const nextRank = getStateRank(nextInfo);
@@ -899,13 +935,14 @@
             dataMap.set(branch, {
                 branch, hasLabel: false, hasPR: true, missing: false,
                 id: candidate.id, url: candidate.url,
+                titleMatch: candidate.titleMatch === true,
                 ...info,
             });
             return;
         }
 
         const entry = dataMap.get(branch);
-        if (!shouldReplaceBranchEntry(entry, info, candidate)) return;
+        if (!shouldReplaceBranchEntry(entry, info, candidate, candidate.titleMatch)) return false;
 
         Object.assign(entry, info, {
             branch,
@@ -913,6 +950,7 @@
             url: candidate.url,
             hasPR: true,
             missing: false,
+            titleMatch: candidate.titleMatch === true,
         });
     }
 
@@ -1048,6 +1086,10 @@
         }
         lastPrState = 'MERGED';
 
+        // Title of this merged PR, used to tell direct backports (bare title
+        // matches ours) from unrelated PRs that merely mention us.
+        const mainPrTitle = findPrTitleInDoc(document, prNumber);
+
         const searchHitsPromise = fetchBackportPRsFromSearch(repo, prNumber);
 
         // 2. Get label branches (expected targets) + linked PRs from DOM
@@ -1084,6 +1126,7 @@
         // 4. Fetch all linked PRs in parallel — each one updates the UI as it resolves.
         //    Branch: prefer candidate.branch (from comment text), fallback to baseBranch
         //    extracted from fetched HTML. Skip if neither is available.
+        //    titleMatch: bare title matches the original PR title → direct backport.
         await Promise.all(linked.map(async (candidate) => {
             const parsed = parseGithubUrl(candidate.url);
             if (!parsed) return;
@@ -1094,6 +1137,7 @@
 
             if (!branch) return; // can't determine branch — skip
 
+            candidate.titleMatch = isDirectBackportTitle(info.title, mainPrTitle);
             upsertBranchEntry(dataMap, branch, candidate, info);
 
             if (!keepExistingUi) {
@@ -1119,6 +1163,7 @@
             const branch = candidate.branch || info.baseBranch;
             if (!branch) return;
 
+            candidate.titleMatch = isDirectBackportTitle(info.title, mainPrTitle);
             upsertBranchEntry(dataMap, branch, candidate, info);
 
             if (!keepExistingUi) {

@@ -72,9 +72,17 @@
 
 同一个目标分支可能存在多个候选 PR，`shouldReplaceBranchEntry` 按以下顺序选最优：
 
-1. 同一个 PR（相同 PR number）→ 允许覆盖（用于状态回填，解决 CLOSED 条目不更新的 bug）
-2. 状态 rank 更高的优先：`MERGED(3) > OPEN(2) > CLOSED(1)`
-3. 同 rank 时取 PR number 更大（更新）的
+1. **标题匹配的直系 backport 优先**：候选 PR 标题剥掉 `[backport -> branch]` 前缀后与原 PR 标题一致（`isDirectBackportTitle`）→ 直接胜出；不匹配的候选不可能取代它，无论状态 rank 或 PR 号大小
+   - 场景：其他 PR 的 backport（如 #26366 `[backport -> next/3.10.x.x] fix: ...anyOf...`）在正文里 mention 了本 PR（"Depends on #25631"），在 timeline 上产生 cross-reference，其标题会被误当成 `branchFromLink` 的分支来源，抢占本 PR 对应分支的坑
+2. 同一个 PR（相同 PR number）→ 允许覆盖（用于状态回填，解决 CLOSED 条目不更新的 bug）
+3. 状态 rank 更高的优先：`MERGED(3) > OPEN(2) > CLOSED(1)`
+4. 同 rank 时取 PR number 更大（更新）的
+
+标题匹配规则（`stripBackportTitlePrefix` + `isDirectBackportTitle`）：
+
+- 候选标题剥掉 `[backport → branch]` / `[backport: branch]` / `[backport branch]` 前缀后，与原 PR 标题比较
+- 比较时：先去尾部空白与结尾的 PR 号（`(#123)`），再 trim + 小写 + 压缩空白
+- 有一方没有 `[backport...]` 前缀时不视为匹配（保持宽松，原 PR 标题可能不带前缀）
 
 ---
 
